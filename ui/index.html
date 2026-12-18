@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+  <title></title>
+  <!-- APP_STYLES -->
+</head>
+<body>
+  <main id="app" hidden>
+    <header class="app-header">
+      <div>
+        <h1 id="title"></h1>
+        <p id="subtitle"></p>
+      </div>
+      <div id="header-actions" class="actions"></div>
+    </header>
+    <div id="stats" class="stats"></div>
+    <nav id="tabs" class="tabs"></nav>
+    <div class="workspace">
+      <section id="catalog" class="catalog">
+        <div id="projects" class="projects"></div>
+        <div id="toolbar" class="toolbar"></div>
+        <div id="list" class="item-list"></div>
+      </section>
+      <section id="preview" class="preview" tabindex="-1"></section>
+    </div>
+  </main>
+  <dialog id="confirm"></dialog>
+  <dialog id="offline"></dialog>
+  <div id="toasts" class="toasts" role="status" aria-live="polite"></div>
+  <!-- APP_SCRIPT -->
+</body>
+</html>

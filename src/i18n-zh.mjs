@@ -86,6 +86,7 @@ export const ZH = {
     toggleThinking: "展开思考摘要",
     hideThinking: "收起思考摘要",
     noQaFound: "未解析到文本问答记录（可能为空会话或尚未落盘）。",
+    truncated: "正文较长，已截断部分内容。",
     sourceNoteWalFallback: "该会话存在未落盘 WAL，正文已自动由 transcript_full.jsonl 补齐预览。",
     sourceNoteDb: "数据来源：本地 SQLite（mode=ro&immutable=1 只读模式）",
     orphanNote: "该目录在 brain/ 下无对应 conversations/*.db 文件，属于孤儿沉积目录。",
@@ -132,6 +133,8 @@ export const ZH = {
     deletePartial: "部分条目清理完成，已跳过被锁定项",
     deleteBlockedLocked: "目标条目当前处于活跃锁定状态，已拦截删除",
     offlineExported: "已生成离线清理脚本",
+    offlineQueued: "已加入退出后清理队列",
+    offlineCleared: "已清空待处理队列",
     errorPrefix: "操作失败：",
   },
 
