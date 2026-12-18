@@ -13,7 +13,8 @@ import {
   clearOfflineQueue, deleteItems, exportOfflineScript, getOfflineQueue, probeLocksBatch, queueOfflineDelete,
 } from '../src/cleaner.mjs';
 import { fieldString, fieldTimestamp, parseFields } from '../src/protobuf.mjs';
-import { getPreview, resolvePaths, scanAll } from '../src/scanner.mjs';
+import { findStaleIndexIds, getPreview, resolvePaths, scanAll } from '../src/scanner.mjs';
+import { ZH } from '../src/i18n-zh.mjs';
 
 const IDs = {
   side: 'side-one-22', wal: 'side-live-22', folder: 'side-fold-22', noProject: 'side-none-22',
@@ -79,7 +80,7 @@ function writeConversation(paths, id, { type = 22, parentId, workspaceUri, proje
     const metadata = Buffer.concat([timestamp(1), ...(owner ? [bytes(20, bytes(1, owner))] : [])]);
     const payload = stepType === 14 ? bytes(19, bytes(2, text))
       : stepType === 15 ? bytes(20, Buffer.concat([bytes(8, text), bytes(3, '思考摘要')]))
-        : Buffer.alloc(0);
+        : text || Buffer.alloc(0);
     insert.run(index, stepType, metadata, payload);
   }
   db.close();
@@ -145,6 +146,16 @@ function fixture(t) {
   transcript(paths, IDs.orphan, 'transcript.jsonl', [{ step_index: 0, type: 'USER_INPUT', content: '孤儿提问' }]);
   fs.mkdirSync(path.join(paths.brainDir, 'tempmediaStorage'));
   return { paths, home, dataDir: path.join(home, 'data'), env: {}, probeLocks: unlocked };
+}
+
+function runEmbeddedOffline(options, script, activeId = '') {
+  // The PowerShell wrapper guards the desktop host. Only run its embedded program on this fixture.
+  const embedded = script.scriptPreview.split("$program = @'\n")[1].split("\n'@")[0];
+  const run = spawnSync(process.execPath, ['--input-type=module', '-'], {
+    cwd: options.home, input: embedded, encoding: 'utf8', timeout: 15000,
+    env: { ...process.env, ANTIGRAVITY_CONVERSATION_ID: activeId },
+  });
+  assert.equal(run.status, 0, run.error?.message ?? run.stderr);
 }
 
 test('protobuf 支持时间戳、未知定宽字段和截断检测', () => {
@@ -219,6 +230,58 @@ test('活动 SQLite WAL 优先补读完整日志，并排除分叉前内容', as
   }
 });
 
+test('子代理从 101 步读取任务，按代理名生成单行标题并回退到专用占位文案', async t => {
+  const options = fixture(t);
+  const { paths } = options;
+  const ids = { nested: 'nested-agent', fallback: 'fallback-agent', untitled: 'nameless-agent', named: 'named-untitled' };
+  const longText = '检索\n\t 项目\u3000资料 ' + '长'.repeat(100);
+  writeConversation(paths, ids.nested, { type: 4, steps: [
+    [0, 101, '', bytes(114, bytes(1, '无关事件'))],
+    [1, 101, '', bytes(114, Buffer.concat([
+      bytes(1, '[Message] content=不应采用的备用内容'),
+      bytes(2, bytes(10, bytes(1, longText))),
+      bytes(3, 'agent_message'),
+    ]))],
+    [2, 15, '', '任务答复'],
+  ] });
+  writeConversation(paths, ids.fallback, { type: 4, steps: [
+    [0, 101, '', bytes(114, bytes(1, '[Message] metadata\ncontent= 备用任务\n '))],
+  ] });
+  writeConversation(paths, ids.untitled, { type: 4 });
+  writeConversation(paths, ids.named, { type: 4 });
+  const db = new DatabaseSync(paths.summariesDbPath);
+  try {
+    const summary = db.prepare('INSERT INTO conversation_summaries (conversation_id, title, parent_conversation_id, agent_name) VALUES (?, ?, ?, ?)');
+    summary.run(ids.nested, '', IDs.parent, 'research');
+    summary.run(ids.fallback, '[browser] 已有前缀', IDs.parent, 'browser');
+    summary.run(ids.untitled, '', IDs.parent, '');
+    summary.run(ids.named, '', IDs.parent, 'research');
+  } finally { db.close(); }
+  const scan = await scanAll(options);
+  assert.deepEqual(scan.errors, []);
+  const subagents = new Map(scan.subagents.map(item => [item.id, item]));
+  const prefix = '检索 项目 资料 ';
+  assert.equal(subagents.get(ids.nested).title, '[research] ' + prefix + '长'.repeat(89 - prefix.length) + '…');
+  assert.equal(subagents.get(ids.nested).firstPrompt, longText);
+  assert.equal(subagents.get(ids.nested).stepCount, 2);
+  assert.equal(subagents.get(ids.nested).turnCount, 1);
+  assert.equal(subagents.get(ids.fallback).title, '[browser] 已有前缀');
+  assert.equal(subagents.get(ids.fallback).firstPrompt, '备用任务');
+  assert.equal(subagents.get(ids.untitled).title, ZH.item.untitledSubagent);
+  assert.equal(subagents.get(ids.named).title, '[research] ' + ZH.item.untitledSubagent);
+  const preview = await getPreview({ ...options, id: ids.nested, kind: 'subagent' });
+  assert.deepEqual(preview.messages[0], {
+    role: 'user', text: longText, thinking: '', stepIndex: 1, createdAt: '2024-12-12T10:40:00.150Z',
+  });
+});
+
+test('预览区分会话文件已消失与会话类型不匹配', async t => {
+  const options = fixture(t);
+  fs.unlinkSync(path.join(options.paths.conversationsDir, `${IDs.side}.db`));
+  await assert.rejects(getPreview({ ...options, id: IDs.side, kind: 'side_question' }), { message: ZH.preview.missingFile });
+  await assert.rejects(getPreview({ ...options, id: IDs.normal, kind: 'side_question' }), { message: ZH.preview.noQaFound });
+});
+
 test('摘要快照读取未 checkpoint 的 FTS 短标题，源数据库和 WAL 字节保持不变', async t => {
   const options = fixture(t);
   const file = options.paths.summariesDbPath;
@@ -226,9 +289,11 @@ test('摘要快照读取未 checkpoint 的 FTS 短标题，源数据库和 WAL �
   try {
     writer.exec('PRAGMA journal_mode=WAL');
     writer.prepare('INSERT INTO conversations_fts VALUES (?, ?, ?)').run(IDs.folder, 'WAL 中的短标题', -1);
+    writer.prepare('INSERT INTO conversations_fts VALUES (?, ?, ?)').run('stale-in-wal', '', 14);
     const before = [fs.readFileSync(file), fs.readFileSync(file + '-wal')];
     const scan = await scanAll(options);
     assert.equal(scan.sideQuestions.find(item => item.id === IDs.folder).title, 'WAL 中的短标题');
+    assert.deepEqual(scan.staleIndexIds, ['stale-in-wal']);
     assert.deepEqual([fs.readFileSync(file), fs.readFileSync(file + '-wal')], before);
   } finally {
     writer.close();
@@ -300,13 +365,7 @@ test('完成永久清理并生成可执行的离线索引和挂起文件清理�
   assert.match(script.scriptPreview, /\[IO.File\]::Open\(\$summaries, 'Open', 'Read', 'None'\)/);
   assert.deepEqual(getOfflineQueue(options.dataDir).deletedIndexIds, [IDs.side]);
 
-  // Run only the embedded program against synthetic data. The PowerShell guard targets the desktop host.
-  const embedded = script.scriptPreview.split("$program = @'\n")[1].split("\n'@")[0];
-  const run = spawnSync(process.execPath, ['--input-type=module', '-'], {
-    cwd: options.home, input: embedded, encoding: 'utf8', timeout: 15000,
-    env: { ...process.env, ANTIGRAVITY_CONVERSATION_ID: '' },
-  });
-  assert.equal(run.status, 0, run.error?.message ?? run.stderr);
+  runEmbeddedOffline(options, script);
   const empty = { deletedIndexIds: [], pendingFileDeletes: [] };
   assert.deepEqual(getOfflineQueue(options.dataDir), empty);
   assert.ok(!fs.existsSync(path.join(options.paths.conversationsDir, `${IDs.folder}.db`)));
@@ -318,6 +377,50 @@ test('完成永久清理并生成可执行的离线索引和挂起文件清理�
     db.close();
   }
   assert.deepEqual(clearOfflineQueue(options.dataDir), empty);
+});
+
+test('空队列也可清理三张表的残留行，并以运行时文件状态为准', t => {
+  const options = fixture(t);
+  const { paths } = options;
+  const stale = ['fts-only-22', 'parent-only-22', 'stale-all-22', 'summary-only-22', 'will-return-22'];
+  const protectedIds = ['tempmediaStorage', 'active-run-22', 'active-at-export-22', '../unsafe-id', IDs.normal];
+  options.env.ANTIGRAVITY_CONVERSATION_ID = 'ACTIVE-AT-EXPORT-22';
+  const db = new DatabaseSync(paths.summariesDbPath);
+  try {
+    const insertSummary = db.prepare('INSERT INTO conversation_summaries (conversation_id) VALUES (?)');
+    const insertFts = db.prepare('INSERT INTO conversations_fts VALUES (?, ?, ?)');
+    const insertParent = db.prepare('INSERT INTO conversation_parents VALUES (?, ?)');
+    for (const id of [...protectedIds.slice(0, -1), 'stale-all-22', 'summary-only-22', 'will-return-22']) insertSummary.run(id);
+    for (const id of [...protectedIds, 'stale-all-22', 'fts-only-22']) insertFts.run(id, '', 13);
+    insertFts.run('fts-only-22', '', 14);
+    for (const id of [...protectedIds, 'stale-all-22', 'parent-only-22']) insertParent.run(id, IDs.parent);
+
+    const expected = ['active-run-22', ...stale];
+    assert.deepEqual(findStaleIndexIds(paths, { env: options.env }), expected);
+    const script = exportOfflineScript(options);
+    assert.deepEqual([script.deletedIndexCount, script.pendingFileCount, script.staleIndexCount], [0, 0, expected.length]);
+    writeConversation(paths, 'will-return-22');
+    const lateId = 'arrived-after-export-22';
+    insertSummary.run(lateId);
+    insertFts.run(lateId, '', 24);
+    insertParent.run(lateId, IDs.parent);
+    runEmbeddedOffline(options, script, 'ACTIVE-RUN-22');
+    for (const table of ['conversation_summaries', 'conversations_fts', 'conversation_parents']) {
+      const count = db.prepare(`SELECT count(*) AS count FROM ${table} WHERE conversation_id = ?`);
+      for (const id of [...stale.slice(0, -1), lateId]) assert.equal(count.get(id).count, 0, `${table}: ${id}`);
+      for (const id of protectedIds) assert.equal(count.get(id).count, 1, `${table}: ${id}`);
+    }
+    assert.ok(db.prepare('SELECT 1 FROM conversation_summaries WHERE conversation_id = ?').get('will-return-22'));
+  } finally { db.close(); }
+});
+
+test('Windows 离线回收命令能通过 Add-Type 编译，无目标时不会调用回收站', { skip: process.platform !== 'win32' }, async t => {
+  const options = fixture(t);
+  await queueOfflineDelete({ ...options, id: IDs.orphan, mode: 'recycle' });
+  const brain = path.join(options.paths.brainDir, IDs.orphan);
+  fs.renameSync(brain, path.join(options.home, 'removed-before-offline'));
+  runEmbeddedOffline(options, exportOfflineScript(options));
+  assert.deepEqual(getOfflineQueue(options.dataDir).pendingFileDeletes, []);
 });
 
 test('Windows 独占探针能识别子进程句柄并拦截永久删除', { skip: process.platform !== 'win32' }, async t => {
@@ -349,6 +452,9 @@ try { [Console]::WriteLine('ready'); [Console]::ReadLine() | Out-Null } finally 
 
 test('MCP stdio 注册入口、App 资源、私有工具与轻量结构化结果', async t => {
   const options = fixture(t);
+  const db = new DatabaseSync(options.paths.summariesDbPath);
+  db.prepare('INSERT INTO conversations_fts VALUES (?, ?, ?)').run('mcp-stale-22', '', 12);
+  db.close();
   const appHtml = path.join(options.home, 'app test #.html');
   fs.writeFileSync(appHtml, '<!doctype html><title>测试</title>');
   const server = fileURLToPath(new URL('../src/server.mjs', import.meta.url));
@@ -384,6 +490,10 @@ test('MCP stdio 注册入口、App 资源、私有工具与轻量结构化结果
     const scan = await client.callTool({ name: 'app_scan_all', arguments: {} });
     assert.equal(scan.structuredContent.sideQuestions.length, 4);
     assert.equal(scan.structuredContent.offlineQueueSummary.deletedIdsCount, 0);
+    assert.equal(scan.structuredContent.offlineQueueSummary.staleIndexCount, 1);
+    assert.equal(scan.structuredContent.offlineQueueSummary.totalCount, 1);
+    const queue = await client.callTool({ name: 'app_get_offline_queue' });
+    assert.deepEqual(queue.structuredContent.staleIndexIds, ['mcp-stale-22']);
     const preview = await client.callTool({ name: 'app_get_preview', arguments: { id: IDs.side, kind: 'side_questions' } });
     assert.equal(preview.structuredContent.kind, 'side_question');
     assert.equal(preview.structuredContent.messages[0].text, '本次问题');

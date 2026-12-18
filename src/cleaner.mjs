@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
-  ID_PATTERN, inspectKind, isSystemId, itemPaths, itemSizes, lockPaths, lockReason,
+  findStaleIndexIds, ID_PATTERN, INDEX_TABLES, inspectKind, isSystemId, itemPaths, itemSizes, lockPaths, lockReason,
   readConversationIndex, resolvePaths, statExisting,
 } from './scanner.mjs';
 import { ZH } from './i18n-zh.mjs';
@@ -14,9 +14,9 @@ $ErrorActionPreference = 'Stop'
 $items = ConvertFrom-Json -InputObject ([Console]::In.ReadToEnd())
 `;
 
-function powershellJson(command, input) {
+function powershellJson(command, input, timeout) {
   const run = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', POWERSHELL_JSON + command], {
-    input: JSON.stringify(input), encoding: 'utf8', windowsHide: true, timeout: 60000,
+    input: JSON.stringify(input), encoding: 'utf8', windowsHide: true, timeout,
   });
   if (run.error) throw run.error;
   if (run.status !== 0) throw new Error(run.stderr.trim() || `PowerShell exit code ${run.status}`);
@@ -40,22 +40,69 @@ ConvertTo-Json -InputObject $locked -Compress
 export function probeLocksBatch(filePaths) {
   const existing = [...new Set(filePaths)].filter(file => statExisting(file));
   if (!existing.length) return new Map(filePaths.map(file => [file, false]));
-  const locked = new Set(powershellJson(PROBE_COMMAND, existing));
+  const locked = new Set(powershellJson(PROBE_COMMAND, existing, 15000));
   return new Map(filePaths.map(file => [file, locked.has(file)]));
 }
 
 const RECYCLE_COMMAND = String.raw`
-Add-Type -AssemblyName Microsoft.VisualBasic
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class SilentRecycle
+{
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct SHFILEOPSTRUCT
+    {
+        public IntPtr hwnd;
+        public uint wFunc;
+        public IntPtr pFrom;
+        public IntPtr pTo;
+        public ushort fFlags;
+        [MarshalAs(UnmanagedType.Bool)] public bool fAnyOperationsAborted;
+        public IntPtr hNameMappings;
+        public IntPtr lpszProgressTitle;
+    }
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern int SHFileOperationW(ref SHFILEOPSTRUCT operation);
+
+    public static void Delete(string[] paths)
+    {
+        var operation = new SHFILEOPSTRUCT {
+            wFunc = 3, // FO_DELETE
+            fFlags = 0x0454, // FOF_SILENT | FOF_NOCONFIRMATION | FOF_ALLOWUNDO | FOF_NOERRORUI
+            pFrom = Marshal.StringToHGlobalUni(string.Join("\0", paths) + "\0\0")
+        };
+        try
+        {
+            int result = SHFileOperationW(ref operation);
+            if (result != 0 || operation.fAnyOperationsAborted)
+                throw new InvalidOperationException(string.Format(
+                    "SHFileOperationW returned 0x{0:X}; aborted: {1}", result, operation.fAnyOperationsAborted));
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(operation.pFrom);
+        }
+    }
+}
+'@
 $results = @(
   foreach ($item in $items) {
     try {
-      foreach ($file in $item.targets) {
-        if (Test-Path -LiteralPath $file.path -PathType Container) {
-          if (!$file.directory) { throw $file.path }
-          [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($file.path, 'OnlyErrorDialogs', 'SendToRecycleBin', 'ThrowException')
-        } elseif (Test-Path -LiteralPath $file.path) {
-          if ($file.directory) { throw $file.path }
-          [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($file.path, 'OnlyErrorDialogs', 'SendToRecycleBin', 'ThrowException')
+      $targets = @(
+        foreach ($file in $item.targets) {
+          if (Test-Path -LiteralPath $file.path) {
+            if ((Test-Path -LiteralPath $file.path -PathType Container) -ne $file.directory) { throw $file.path }
+            $file.path
+          }
+        }
+      )
+      if ($targets.Count) {
+        [SilentRecycle]::Delete([string[]]$targets)
+        foreach ($target in $targets) {
+          if (Test-Path -LiteralPath $target) { throw ("SHFileOperationW left target: " + $target) }
         }
       }
       @{ id = $item.id; error = $null }
@@ -68,7 +115,7 @@ ConvertTo-Json -InputObject $results -Compress
 `;
 
 function recycleBatch(items) {
-  return powershellJson(RECYCLE_COMMAND, items);
+  return powershellJson(RECYCLE_COMMAND, items, 35000);
 }
 
 function validateId(id, env = process.env) {
@@ -225,7 +272,7 @@ export async function queueOfflineDelete({
 }
 
 // This function is embedded in the exported script and must run independently of the plugin.
-async function runOffline({ dataDir, paths, lockCommand, recycleCommand, blockedMessage }) {
+async function runOffline({ dataDir, paths, lockCommand, recycleCommand, blockedMessage, idPattern, indexTables, activeId }) {
   const fs = await import('node:fs');
   const path = await import('node:path');
   const { spawnSync } = await import('node:child_process');
@@ -246,12 +293,14 @@ async function runOffline({ dataDir, paths, lockCommand, recycleCommand, blocked
     return stat;
   }
 
+  const validId = new RegExp(idPattern);
+  const reservedIds = ['tempmediastorage', activeId, process.env.ANTIGRAVITY_CONVERSATION_ID?.toLowerCase()];
+  function canCleanId(id) {
+    return typeof id === 'string' && validId.test(id) && !reservedIds.includes(id.toLowerCase());
+  }
+
   function validateId(id) {
-    const active = process.env.ANTIGRAVITY_CONVERSATION_ID?.toLowerCase();
-    if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{8,64}$/.test(id)
-      || ['tempmediastorage', active].includes(id.toLowerCase())) {
-      throw new Error(`Invalid ID: ${id}`);
-    }
+    if (!canCleanId(id)) throw new Error(`Invalid ID: ${id}`);
   }
 
   function powerShell(command, input) {
@@ -309,15 +358,21 @@ async function runOffline({ dataDir, paths, lockCommand, recycleCommand, blocked
       for (const target of item.targets) fs.rmSync(target.path, { recursive: target.directory, force: true });
     }
   }
-  if (ids.size && existing(paths.summariesDbPath)) {
+  if (existing(paths.summariesDbPath)) {
     const db = new DatabaseSync(paths.summariesDbPath);
     try {
       db.exec('BEGIN IMMEDIATE');
-      const fts = db.prepare('DELETE FROM conversations_fts WHERE conversation_id = ?');
-      const parents = db.prepare('DELETE FROM conversation_parents WHERE conversation_id = ?');
+      const tables = new Set(db.prepare('SELECT name FROM sqlite_master').all().map(row => row.name));
+      const index = indexTables.filter(table => tables.has(table));
+      for (const table of index) {
+        for (const { conversation_id: id } of db.prepare(`SELECT DISTINCT conversation_id FROM ${table}`).iterate()) {
+          if (canCleanId(id)) ids.add(id);
+        }
+      }
+      const remove = index.map(table => db.prepare(`DELETE FROM ${table} WHERE conversation_id = ?`));
       for (const id of ids) {
-        fts.run(id);
-        parents.run(id);
+        if (existing(path.join(paths.conversationsDir, `${id}.db`))) continue;
+        for (const statement of remove) statement.run(id);
       }
       db.exec('COMMIT');
     } finally {
@@ -340,15 +395,18 @@ function psString(value) {
   return `'${value.replaceAll("'", "''")}'`;
 }
 
-export function exportOfflineScript({ dataDir, paths: options, reveal = false }) {
+export function exportOfflineScript({ dataDir, paths: options, env = process.env, reveal = false }) {
   const paths = Object.fromEntries(Object.entries(resolvePaths(options)).map(([key, value]) => [key, path.resolve(value)]));
   const queue = getOfflineQueue(dataDir);
+  const staleIndexCount = findStaleIndexIds(paths, { env }).length;
   const scriptPath = path.resolve(dataDir, 'cleanup-side-questions-offline.ps1');
   assertOrdinaryPath(scriptPath, false);
   const config = JSON.stringify({
     dataDir: path.resolve(dataDir), paths,
     lockCommand: POWERSHELL_JSON + PROBE_COMMAND, recycleCommand: POWERSHELL_JSON + RECYCLE_COMMAND,
     blockedMessage: ZH.toast.deleteBlockedLocked,
+    idPattern: ID_PATTERN.source, indexTables: INDEX_TABLES,
+    activeId: env.ANTIGRAVITY_CONVERSATION_ID?.toLowerCase(),
   });
   const scriptPreview = `$ErrorActionPreference = 'Stop'
 if (Get-Process -Name '*language_server*' -ErrorAction SilentlyContinue) { throw ${psString(ZH.offlineModal.desc)} }
@@ -373,6 +431,6 @@ ${reveal ? `explorer.exe ${psString(`/select,"${scriptPath}"`)}\n` : ''}`;
   }
   return {
     scriptPath, scriptPreview,
-    deletedIndexCount: queue.deletedIndexIds.length, pendingFileCount: queue.pendingFileDeletes.length,
+    deletedIndexCount: queue.deletedIndexIds.length, pendingFileCount: queue.pendingFileDeletes.length, staleIndexCount,
   };
 }

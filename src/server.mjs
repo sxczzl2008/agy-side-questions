@@ -9,7 +9,7 @@ import { z } from 'zod';
 import {
   clearOfflineQueue, deleteItems, exportOfflineScript, getOfflineQueue, queueOfflineDelete,
 } from './cleaner.mjs';
-import { getPreview, scanAll } from './scanner.mjs';
+import { findStaleIndexIds, getPreview, resolvePaths, scanAll } from './scanner.mjs';
 import { ZH } from './i18n-zh.mjs';
 
 const resourceUri = 'ui://side-questions/app.html';
@@ -70,11 +70,15 @@ export function createServer({
   });
 
   register('app_scan_all', ZH.toolbar.refresh, {}, appMetadata, async () => {
-    const scan = await scanAll(options);
+    const { staleIndexIds, ...scan } = await scanAll(options);
     const queue = getOfflineQueue(dataDir);
     const offlineQueueSummary = {
       deletedIdsCount: queue.deletedIndexIds.length,
       pendingLockedIdsCount: queue.pendingFileDeletes.length,
+      staleIndexCount: staleIndexIds.length,
+      totalCount: new Set([
+        ...queue.deletedIndexIds, ...queue.pendingFileDeletes.map(entry => entry.id), ...staleIndexIds,
+      ]).size,
     };
     return response(`${ZH.tabs.sideQuestions} ${scan.stats.sideQuestionsCount} · ${ZH.tabs.subagents} ${scan.stats.subagentsCount} · ${ZH.tabs.orphans} ${scan.stats.orphansCount}`,
       { ...scan, offlineQueueSummary });
@@ -106,8 +110,9 @@ export function createServer({
   }, appMetadata, async args => response(ZH.offlineModal.pendingFiles, await queueOfflineDelete({ ...args, ...options })));
   register('app_get_offline_queue', ZH.offlineModal.title, {}, appMetadata, () => {
     const queue = getOfflineQueue(dataDir);
-    return response(queue.deletedIndexIds.length || queue.pendingFileDeletes.length
-      ? ZH.offlineModal.title : ZH.offlineModal.emptyQueue, queue);
+    const staleIndexIds = findStaleIndexIds(resolvePaths(paths), { env });
+    return response(queue.deletedIndexIds.length || queue.pendingFileDeletes.length || staleIndexIds.length
+      ? ZH.offlineModal.title : ZH.offlineModal.emptyQueue, { ...queue, staleIndexIds });
   });
   register('app_export_offline_script', ZH.offlineModal.exportBtn, {}, appMetadata, () => {
     return response(ZH.toast.offlineExported, exportOfflineScript({ ...options, reveal: true }));

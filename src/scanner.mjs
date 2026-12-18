@@ -10,6 +10,7 @@ import { ZH } from './i18n-zh.mjs';
 export const SYSTEM_BRAIN_DIRS = new Set(['tempmediaStorage']);
 export const UNASSIGNED_PROJECT = '__unassigned__';
 export const ID_PATTERN = /^[a-zA-Z0-9_-]{8,64}$/;
+export const INDEX_TABLES = ['conversation_summaries', 'conversations_fts', 'conversation_parents'];
 
 export function resolvePaths({
   agDir = path.join(os.homedir(), '.gemini', 'antigravity'),
@@ -87,11 +88,12 @@ function openReadonly(file, immutable = true) {
   });
 }
 
-function readSummaries(file) {
+function readSummaries(file, includeIndexIds) {
   const summaries = new Map();
   const parents = new Map();
   const titles = new Map();
-  if (!statExisting(file)?.isFile()) return { summaries, parents, titles };
+  const indexIds = new Set();
+  if (!statExisting(file)?.isFile()) return { summaries, parents, titles, indexIds };
 
   let tempDir;
   let db;
@@ -126,7 +128,14 @@ function readSummaries(file) {
         SELECT conversation_id, title FROM conversations_fts WHERE chunk_index = -1 AND title != ''
       `).iterate()) titles.set(row.conversation_id, row.title);
     }
-    return { summaries, parents, titles };
+    if (includeIndexIds) {
+      for (const table of INDEX_TABLES.filter(name => tables.has(name))) {
+        for (const { conversation_id } of db.prepare(`SELECT DISTINCT conversation_id FROM ${table}`).iterate()) {
+          indexIds.add(conversation_id);
+        }
+      }
+    }
+    return { summaries, parents, titles, indexIds };
   } finally {
     db?.close();
     if (tempDir) fs.rmSync(tempDir, { recursive: true, force: true });
@@ -173,13 +182,21 @@ async function listConversations(env, fetchImpl) {
   }
 }
 
-export async function readConversationIndex(paths, { env = process.env, fetchImpl = fetch } = {}) {
+export async function readConversationIndex(paths, { env = process.env, fetchImpl = fetch, includeIndexIds = false } = {}) {
   const listed = await listConversations(env, fetchImpl);
-  return { ...readSummaries(paths.summariesDbPath), listed };
+  return { ...readSummaries(paths.summariesDbPath, includeIndexIds), listed };
 }
 
 export function isSystemId(id) {
   return [...SYSTEM_BRAIN_DIRS].some(name => name.toLowerCase() === id.toLowerCase());
+}
+
+export function findStaleIndexIds(paths, { env = process.env, indexIds } = {}) {
+  const active = env.ANTIGRAVITY_CONVERSATION_ID?.toLowerCase();
+  const ids = indexIds ?? readSummaries(paths.summariesDbPath, true).indexIds;
+  return [...ids].filter(id => typeof id === 'string' && ID_PATTERN.test(id)
+    && !isSystemId(id) && id.toLowerCase() !== active
+    && !statExisting(path.join(paths.conversationsDir, `${id}.db`))).sort();
 }
 
 export function itemPaths(paths, id) {
@@ -283,7 +300,20 @@ function readSteps(db, kind, trajectoryId) {
       if (step.stepIndex > forkIndex) forkIndex = step.stepIndex;
       continue;
     }
-    if (step.step_type === 101) continue;
+    if (step.step_type === 101) {
+      if (kind !== 'subagent') continue;
+      const outer = parseFields(step.step_payload);
+      const ephemeral = parseFields(fieldBytes(outer, 114));
+      const label = fieldString(ephemeral, 1);
+      if (fieldString(ephemeral, 3) !== 'agent_message' && !label.startsWith('[Message]')) continue;
+      const envelope = parseFields(fieldBytes(ephemeral, 2));
+      const prompt = parseFields(fieldBytes(envelope, 10));
+      const content = fieldString(prompt, 1).trim() || label.replace(/^\[Message\][\s\S]*?content=/, '').trim();
+      if (!content) continue;
+      ownCount++;
+      messages.push({ role: 'user', text: content, thinking: '', createdAt: fieldTimestamp(metadata, 1), stepIndex: step.stepIndex });
+      continue;
+    }
     ownCount++;
     const user = step.step_type === 14;
     const payload = parseFields(fieldBytes(parseFields(step.step_payload), user ? 19 : 20));
@@ -348,6 +378,11 @@ function firstPrompt(messages) {
   return messages.find(message => message.role === 'user' && message.text)?.text.trim().slice(0, 300) ?? '';
 }
 
+function compactTitle(text) {
+  const title = text.replace(/\s+/g, ' ').trim();
+  return title.length > 90 ? title.slice(0, 89).trimEnd() + '…' : title;
+}
+
 function readConversation(id, files, index, projectInfo, preview) {
   const db = openReadonly(files.db);
   try {
@@ -384,16 +419,20 @@ function readConversation(id, files, index, projectInfo, preview) {
       }
     }
     const prompt = firstPrompt(messages);
+    const agentName = summary?.agent_name || '';
+    const baseTitle = index.titles.get(id) || summary?.title || compactTitle(prompt);
+    let title = baseTitle || (kind === 'subagent' ? ZH.item.untitledSubagent : ZH.item.untitled);
+    if (kind === 'subagent' && agentName && !title.startsWith(`[${agentName}]`)) title = `[${agentName}] ${title}`;
     const createdAt = fieldTimestamp(metadata, 2) || messages[0]?.createdAt || null;
     const modifiedAt = Math.max(statExisting(files.db)?.mtimeMs ?? 0, statExisting(files.wal)?.mtimeMs ?? 0);
     const item = {
       id, kind, projectId, workspaceUri, parentId, createdAt,
-      agentName: summary?.agent_name || '',
+      agentName,
       hasWalData: (statExisting(files.wal)?.size ?? 0) > 0,
       projectName: projectInfo.projectNames.get(projectId) || (projectId === UNASSIGNED_PROJECT ? ZH.projectFilter.unassigned : projectId),
       parentTitle: parentListedTitle || parentSummary?.title || index.titles.get(parentId) || '',
       parentRunState: parentListedRunState ?? parentSummary?.status ?? null,
-      title: index.titles.get(id) || summary?.title || prompt || ZH.item.untitled,
+      title,
       lastActiveAt: asIso(summary?.last_modified_time) || messages.findLast(message => message.createdAt)?.createdAt
         || new Date(modifiedAt).toISOString(),
       firstPrompt: prompt, stepCount, turnCount: messages.filter(message => message.role === 'user').length,
@@ -420,7 +459,7 @@ export async function scanAll(options = {}) {
   const paths = resolvePaths(options.paths ?? options);
   const env = options.env ?? process.env;
   const projectInfo = readProjects(paths);
-  const index = await readConversationIndex(paths, options);
+  const index = await readConversationIndex(paths, { ...options, includeIndexIds: true });
   const dbIds = new Set();
   const sideQuestions = [];
   const subagents = [];
@@ -460,7 +499,8 @@ export async function scanAll(options = {}) {
     sideQuestionsBytes: totalBytes(sideQuestions), subagentsBytes: totalBytes(subagents),
     orphansBytes: totalBytes(orphans), totalHiddenBytes: totalBytes(all),
   };
-  return { sideQuestions, subagents, orphans, projects: projectInfo.projects, stats, errors };
+  const staleIndexIds = findStaleIndexIds(paths, { env, indexIds: index.indexIds });
+  return { sideQuestions, subagents, orphans, projects: projectInfo.projects, stats, errors, staleIndexIds };
 }
 
 export async function getPreview({ id, kind, ...options }) {
@@ -470,11 +510,14 @@ export async function getPreview({ id, kind, ...options }) {
   }
   const paths = resolvePaths(options.paths ?? options);
   const files = itemPaths(paths, id);
-  if (kind === 'orphan' && !statExisting(files.db) && statExisting(files.brain)?.isDirectory()) {
+  const dbStat = statExisting(files.db);
+  if (kind === 'orphan' && !dbStat && statExisting(files.brain)?.isDirectory()) {
     return { id, kind, source: 'orphan', usedWalFallback: false, messages: [], orphanFiles: directoryFiles(files.brain) };
   }
-  if (kind !== 'orphan' && statExisting(files.db)?.isFile()) {
+  if (kind !== 'orphan') {
+    if (!dbStat?.isFile()) throw new Error(ZH.preview.missingFile);
     const index = await readConversationIndex(paths, options);
+    if (!statExisting(files.db)?.isFile()) throw new Error(ZH.preview.missingFile);
     const result = readConversation(id, files, index, readProjects(paths), true);
     if (result?.item.kind === kind) {
       const { messages, usedWalFallback } = result;

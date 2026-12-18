@@ -122,6 +122,13 @@ button, select, input { min-width: 0; }
   align-items: center;
   gap: 7px;
 }
+.delete-progress {
+  flex-basis: 100%;
+  color: var(--secondary);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.delete-progress:empty { display: none; }
 .stats { padding-bottom: 13px; }
 .metric, .badge {
   display: inline-flex;
@@ -329,7 +336,8 @@ dialog > * + * { margin-top: 12px; }
 .queue-section + .queue-section { margin-top: 9px; }
 .queue-list { list-style: none; margin: 4px 0 0; padding: 0; max-height: 180px; overflow: auto; }
 .queue-list li { display: grid; gap: 2px; border-bottom: 1px solid var(--hairline); padding: 5px 0; overflow-wrap: anywhere; }
-.queue-list span { color: var(--secondary); font-size: 12px; }
+.queue-list span, .queue-overflow { color: var(--secondary); font-size: 12px; }
+.queue-overflow { margin-top: 4px; }
 .script-output { margin-top: 10px; overflow-wrap: anywhere; }
 .script-output pre { max-height: 180px; }
 .toasts {

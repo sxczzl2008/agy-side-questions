@@ -16,6 +16,7 @@ const date = new Intl.DateTimeFormat("zh-CN", {
 });
 const sizeFormat = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 1 });
 const collator = new Intl.Collator("zh-CN", { numeric: true });
+const CHUNK_SIZE = 5;
 const sorts = {
   lastActiveDesc: (a, b) => timestamp(b.lastActiveAt) - timestamp(a.lastActiveAt),
   createdDesc: (a, b) => timestamp(b.createdAt) - timestamp(a.createdAt),
@@ -26,12 +27,15 @@ const state = {
   tab: "sideQuestions", project: null, query: "", sort: "lastActiveDesc", mode: "recycle",
   selected: new Set(), collapsed: new Set(), unlocked: false,
   scan: null, scanRequest: null, active: null, preview: null, previewError: null, previewVersion: 0,
-  busy: false, offlineLoading: false, offline: null, exported: null, offlineError: null,
+  busy: false, deleteProgress: null, offlineLoading: false, offline: null, exported: null, offlineError: null,
 };
 let pendingOpen = {};
 let connected = false;
 let toolbar;
 const shownHostStyles = new Set();
+const deleteStatus = el("span", "delete-progress");
+deleteStatus.setAttribute("role", "status");
+$("header-actions").after(deleteStatus);
 
 function el(tag, className, value) {
   const node = document.createElement(tag);
@@ -149,13 +153,18 @@ function renderHeader() {
   const stats = state.scan?.stats;
   const count = value => stats ? number.format(value) : "—";
   const queue = state.scan?.offlineQueueSummary;
-  const queueCount = queue ? queue.deletedIdsCount + queue.pendingLockedIdsCount : 0;
+  const queueCount = queue?.totalCount ?? (queue
+    ? Math.max(queue.deletedIdsCount, queue.staleIndexCount ?? 0) + queue.pendingLockedIdsCount : 0);
   const refresh = button(!connected || state.scanRequest ? ZH.toolbar.refreshing : ZH.toolbar.refresh, scan, "button");
   refresh.disabled = !connected || !!state.scanRequest || state.busy;
   const offline = button(ZH.toolbar.offlineIndexBtn, openOffline, "button");
-  offline.disabled = !connected;
+  offline.disabled = !connected || state.busy;
   if (queueCount) offline.append(el("span", "badge", number.format(queueCount)));
   $("header-actions").replaceChildren(refresh, offline);
+  const progress = state.deleteProgress;
+  deleteStatus.textContent = progress
+    ? `${ZH.toast.deleteProgress} ${progress.done}/${progress.total}…` + (progress.freedBytes ? " · " + bytes(progress.freedBytes) : "")
+    : "";
   $("stats").replaceChildren(
     metric(ZH.stats.sideQuestionsCount, count(stats?.sideQuestionsCount)),
     metric(ZH.stats.cleanableCount, count(stats?.sideQuestionsCleanable), "success"),
@@ -411,6 +420,7 @@ async function openPreview(item, reveal = false) {
     if (version !== state.previewVersion) return;
     state.preview = data;
   } catch (error) {
+    if (error.message === ZH.preview.missingFile) void scan();
     if (version !== state.previewVersion) return;
     state.previewError = errorText(error);
   }
@@ -572,21 +582,41 @@ async function mutate(action) {
 
 async function deleteItems(items, mode, unlocked) {
   await mutate(async () => {
-    const result = await server("app_delete_items", {
-      ids: items.map(item => item.id), kind: items[0].kind, mode,
-      ...(unlocked ? { confirmSubagentUnlock: true } : {}),
-    });
-    if (result.deleted.length) {
-      const label = result.skippedLocked.length ? ZH.toast.deletePartial
-        : result.mode === "permanent" ? ZH.toast.deleteSuccessPermanent : ZH.toast.deleteSuccessRecycle;
-      toast(label + " · " + number.format(result.deleted.length) + " · " + bytes(result.totalFreedBytes),
-        result.skippedLocked.length ? "warning" : "success");
-    } else if (result.skippedLocked.length) {
-      toast(ZH.toast.deleteBlockedLocked, "warning");
+    const progress = { done: 0, total: items.length, freedBytes: 0 };
+    let deleted = 0;
+    let skippedLocked = 0;
+    const errors = [];
+    state.deleteProgress = progress;
+    renderHeader();
+    try {
+      for (let start = 0; start < items.length; start += CHUNK_SIZE) {
+        const chunk = items.slice(start, start + CHUNK_SIZE);
+        const result = await server("app_delete_items", {
+          ids: chunk.map(item => item.id), kind: items[0].kind, mode,
+          ...(unlocked ? { confirmSubagentUnlock: true } : {}),
+        });
+        deleted += result.deleted.length;
+        skippedLocked += result.skippedLocked.length;
+        errors.push(...result.errors);
+        progress.done += chunk.length;
+        progress.freedBytes += result.totalFreedBytes;
+        renderHeader();
+      }
+    } finally {
+      state.deleteProgress = null;
+      resetSelection();
+      if (deleted) {
+        const label = skippedLocked ? ZH.toast.deletePartial
+          : mode === "permanent" ? ZH.toast.deleteSuccessPermanent : ZH.toast.deleteSuccessRecycle;
+        toast(label + " · " + number.format(deleted) + " · " + bytes(progress.freedBytes),
+          skippedLocked ? "warning" : "success");
+      } else if (skippedLocked) {
+        toast(ZH.toast.deleteBlockedLocked, "warning");
+      }
+      for (const issue of errors) toast(errorText(issue.message), "danger");
+      if (state.scanRequest) await state.scanRequest;
+      await scan();
     }
-    for (const issue of result.errors) toast(errorText(issue.message), "danger");
-    resetSelection();
-    await scan();
   });
 }
 
@@ -598,19 +628,22 @@ async function queueItem(item) {
   });
 }
 
-function queueSection(label, entries, pending) {
+function queueSection(label, entries, pending, limit = entries.length) {
   const section = el("section", "queue-section");
   section.append(el("h3", "", label + " · " + number.format(entries.length)));
   if (!entries.length) return section;
   const list = el("ul", "queue-list");
-  for (const record of entries) {
+  for (const record of entries.slice(0, limit)) {
     const entry = typeof record === "string" ? { id: record } : record;
     const item = el("li");
-    item.append(el("strong", "", entry.title || entry.id), el("code", "", entry.id),
-      el("span", "", [pending ? modeText(entry.mode) : "", stamp(pending ? entry.queuedAt : entry.deletedAt)].filter(Boolean).join(" · ")));
+    if (entry.title) item.append(el("strong", "", entry.title));
+    item.append(el("code", "", entry.id));
+    if (pending) item.append(el("span", "", [modeText(entry.mode), stamp(entry.queuedAt)].join(" · ")));
+    else if (entry.deletedAt) item.append(el("span", "", stamp(entry.deletedAt)));
     list.append(item);
   }
   section.append(list);
+  if (entries.length > limit) section.append(el("p", "queue-overflow", "… +" + number.format(entries.length - limit)));
   return section;
 }
 
@@ -622,11 +655,16 @@ function renderOffline() {
   const body = el("div", "offline-body");
   const queue = state.offline;
   const pending = queue && (queue.deletedIndexIds.length || queue.pendingFileDeletes.length);
+  const stale = queue?.staleIndexIds ?? [];
+  const canExport = pending || stale.length;
   if (state.offlineError) body.append(el("p", "notice danger", state.offlineError));
   if (queue) {
     body.append(queueSection(ZH.offlineModal.pendingDeleted, queue.deletedIndexIds, false),
       queueSection(ZH.offlineModal.pendingFiles, queue.pendingFileDeletes, true));
-    if (!pending) body.append(el("p", "empty", ZH.offlineModal.emptyQueue));
+    const queuedIds = new Set(queue.deletedIndexIds.map(entry => typeof entry === "string" ? entry : entry.id));
+    const staleOnly = stale.filter(id => !queuedIds.has(id));
+    if (staleOnly.length) body.append(queueSection(ZH.offlineModal.detectedStaleIndex, staleOnly, false, 20));
+    if (!canExport) body.append(el("p", "empty", ZH.offlineModal.emptyQueue));
   }
   if (state.offlineLoading) body.append(el("p", "notice", ZH.toolbar.refreshing));
   const scriptPath = state.exported?.scriptPath || queue?.lastScriptPath;
@@ -639,7 +677,8 @@ function renderOffline() {
   const footer = el("div", "actions dialog-actions");
   const exportScript = button(ZH.offlineModal.exportBtn, exportOffline, "button primary");
   const clear = button(ZH.offlineModal.clearQueueBtn, clearOffline, "button");
-  exportScript.disabled = clear.disabled = !pending || state.busy || state.offlineLoading;
+  exportScript.disabled = !canExport || state.busy || state.offlineLoading;
+  clear.disabled = !pending || state.busy || state.offlineLoading;
   footer.append(close, clear, exportScript);
   dialog.replaceChildren(modalHeading(dialog, ZH.offlineModal.title),
     el("p", "secondary", ZH.offlineModal.desc), body, footer);

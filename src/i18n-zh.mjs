@@ -53,6 +53,7 @@ export const ZH = {
 
   item: {
     untitled: "（无标题侧边对话）",
+    untitledSubagent: "（无标题子代理）",
     parentPrefix: "主对话：",
     parentUnknown: "未关联到已知主对话",
     workspacePrefix: "项目：",
@@ -86,6 +87,7 @@ export const ZH = {
     toggleThinking: "展开思考摘要",
     hideThinking: "收起思考摘要",
     noQaFound: "未解析到文本问答记录（可能为空会话或尚未落盘）。",
+    missingFile: "该会话文件已不存在，可能已被清理，正在自动刷新列表。",
     truncated: "正文较长，已截断部分内容。",
     sourceNoteWalFallback: "该会话存在未落盘 WAL，正文已自动由 transcript_full.jsonl 补齐预览。",
     sourceNoteDb: "数据来源：本地 SQLite（mode=ro&immutable=1 只读模式）",
@@ -112,6 +114,7 @@ export const ZH = {
     title: "退出后清理脚本（索引幽灵行与挂起项）",
     desc: "当 Antigravity 完全退出、conversation_summaries.db 释放句柄后，运行下方脚本即可安全清理已删会话在 conversations_fts / conversation_parents 中的残留索引行，以及此前处于活跃锁定状态的挂起条目。",
     pendingDeleted: "待清索引的已删会话",
+    detectedStaleIndex: "自动检测到索引库残留幽灵行（对应 .db 已删除）",
     pendingFiles: "待退出后清理的锁定条目",
     exportBtn: "生成并定位 .ps1 脚本",
     exportedPrefix: "已生成脚本：",
@@ -130,6 +133,7 @@ export const ZH = {
   toast: {
     deleteSuccessRecycle: "已安全移入回收站",
     deleteSuccessPermanent: "已彻底删除",
+    deleteProgress: "正在分批清理",
     deletePartial: "部分条目清理完成，已跳过被锁定项",
     deleteBlockedLocked: "目标条目当前处于活跃锁定状态，已拦截删除",
     offlineExported: "已生成离线清理脚本",
