@@ -1,0 +1,25 @@
+{
+  "name": "agy-side-questions",
+  "version": "1.0.0",
+  "description": "Antigravity MCP App plugin for viewing, previewing, and safely cleaning hidden /btw side-question conversations.",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "install:plugin": "node scripts/install.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.0.0",
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "dompurify": "^3.5.1",
+    "esbuild": "^0.25.0",
+    "marked": "^18.4.0"
+  }
+}
