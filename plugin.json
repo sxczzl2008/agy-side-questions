@@ -4,6 +4,9 @@
   "version": "1.0.0",
   "description": "在独立工作区面板中按项目分类查看、只读预览并安全清理被 Antigravity 隐藏的 /btw 侧边对话，按需查看列表外子代理与孤儿沉积目录。",
   "logo": "assets/logo.svg",
+  "author": "sxczzl2008",
+  "homepage": "https://github.com/sxczzl2008/agy-side-questions",
+  "repository": "https://github.com/sxczzl2008/agy-side-questions",
   "suggestedPrompts": [
     "打开侧边对话管理面板查看当前的 /btw 侧边对话",
     "统计隐藏侧边对话与列表外子代理的本地磁盘占用",

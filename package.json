@@ -1,7 +1,13 @@
 {
   "name": "agy-side-questions",
   "version": "1.0.0",
+  "license": "MIT",
   "description": "Antigravity MCP App plugin for viewing, previewing, and safely cleaning hidden /btw side-question conversations.",
+  "homepage": "https://github.com/sxczzl2008/agy-side-questions#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sxczzl2008/agy-side-questions.git"
+  },
   "type": "module",
   "private": true,
   "engines": {
